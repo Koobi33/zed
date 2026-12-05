@@ -488,6 +488,13 @@ impl Client {
             }
             _ = timeout_fut => {
                 log::error!("cancelled csp request task for {method:?} id {id} which took over {:?}", timeout.unwrap());
+                self.notify(
+                    Cancelled::METHOD,
+                    ClientNotification::Cancelled(CancelledParams {
+                        request_id: RequestId::Int(id),
+                        reason: Some("request timed out".into()),
+                    })
+                ).log_err();
                 anyhow::bail!("Context server request timeout");
             }
         }
@@ -626,5 +633,97 @@ impl Drop for NotificationSubscription {
             handler_ids.retain(|id| *id != self.id);
             !handler_ids.is_empty()
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use std::pin::Pin;
+
+    /// Records every message the client sends and never answers.
+    struct RecordingTransport {
+        sent: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for RecordingTransport {
+        async fn send(&self, message: String) -> Result<()> {
+            self.sent.lock().push(message);
+            Ok(())
+        }
+
+        fn receive(&self) -> Pin<Box<dyn futures::Stream<Item = String> + Send>> {
+            Box::pin(futures::stream::pending())
+        }
+
+        fn receive_err(&self) -> Pin<Box<dyn futures::Stream<Item = String> + Send>> {
+            Box::pin(futures::stream::pending())
+        }
+    }
+
+    fn recording_client(cx: &mut TestAppContext) -> (Arc<Client>, Arc<Mutex<Vec<String>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let transport = Arc::new(RecordingTransport { sent: sent.clone() });
+        let client = Client::new(
+            ContextServerId("test".into()),
+            "test".into(),
+            transport,
+            None,
+            cx.to_async(),
+        )
+        .unwrap();
+        (Arc::new(client), sent)
+    }
+
+    fn sent_cancel(sent: &Arc<Mutex<Vec<String>>>) -> bool {
+        sent.lock()
+            .iter()
+            .any(|message| message.contains(Cancelled::METHOD))
+    }
+
+    #[gpui::test]
+    async fn test_explicit_cancel_sends_cancelled(cx: &mut TestAppContext) {
+        let (client, sent) = recording_client(cx);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let request = cx.background_spawn({
+            let client = client.clone();
+            async move {
+            client
+                .request_with::<Value>("tools/call", Value::Null, Some(cancel_rx), None)
+                .await
+            }
+        });
+        cx.run_until_parked();
+        cancel_tx.send(()).unwrap();
+        assert!(request.await.is_err());
+        cx.run_until_parked();
+        assert!(sent_cancel(&sent));
+        drop(client);
+    }
+
+    #[gpui::test]
+    async fn test_timeout_sends_cancelled(cx: &mut TestAppContext) {
+        let (client, sent) = recording_client(cx);
+        let request = cx.background_spawn({
+            let client = client.clone();
+            async move {
+            client
+                .request_with::<Value>(
+                    "tools/call",
+                    Value::Null,
+                    None,
+                    Some(Duration::from_secs(1)),
+                )
+                .await
+            }
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(2));
+        assert!(request.await.is_err());
+        cx.run_until_parked();
+        assert!(sent_cancel(&sent), "timed-out request was not cancelled on the server");
+        drop(client);
     }
 }
